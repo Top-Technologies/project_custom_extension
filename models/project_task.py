@@ -5,6 +5,8 @@ class Task(models.Model):
     _inherit = 'project.task'
 
     daily_log_ids = fields.One2many('project.task.log', 'task_id', string='Daily Logs')
+    task_request_ids = fields.One2many('project.task.request', 'task_id', string='Requests')
+    is_internal_project = fields.Boolean(compute='_compute_is_internal_project', string='Is Internal Project')
 
     quantification_type = fields.Selection([
         ('quantified', 'Quantified'),
@@ -13,8 +15,8 @@ class Task(models.Model):
     start_date = fields.Date(string='Start Date')
     completed_date = fields.Date(string='Completed Date')
     end_date = fields.Date(string='Planned End Date', help='Planned end date for the task')
-    target_no = fields.Float(string='Target No', compute='_compute_quantification_totals', store=True, readonly=False)
-    actual_no = fields.Float(string='Actual No', compute='_compute_quantification_totals', store=True, readonly=False)
+    target_no = fields.Float(string='Target No', compute='_compute_quantification_totals', store=True, readonly=False, recursive=True)
+    actual_no = fields.Float(string='Actual No', compute='_compute_quantification_totals', store=True, readonly=False, recursive=True)
     variation_no = fields.Float(string='Variation', compute='_compute_variation_no', store=True)
 
     is_delayed = fields.Boolean(string='Is Delayed', compute='_compute_is_delayed', search='_search_is_delayed')
@@ -38,6 +40,11 @@ class Task(models.Model):
     def _compute_is_client_project(self):
         for task in self:
             task.is_client_project = task.project_id and getattr(task.project_id, 'x_project_type', False) == 'client'
+
+    @api.depends('project_id', 'project_id.x_project_type')
+    def _compute_is_internal_project(self):
+        for task in self:
+            task.is_internal_project = task.project_id and getattr(task.project_id, 'x_project_type', False) == 'internal'
 
     @api.depends_context('uid')
     @api.depends('start_date', 'end_date', 'date_deadline', 'parent_id', 'project_id', 'project_id.x_project_type')
@@ -63,10 +70,49 @@ class Task(models.Model):
         for task in self:
             task.is_project_manager = is_manager
 
+    @api.onchange('stage_id')
+    def _onchange_stage_id_sync_state(self):
+        if self.stage_id:
+            sname = (self.stage_id.name or '').strip().lower()
+            if sname in ['implemented', 'done'] or self.stage_id.fold:
+                self.state = '1_done'
+                if not self.completed_date:
+                    self.completed_date = fields.Date.context_today(self)
+            elif sname in ['cancelled', 'canceled']:
+                self.state = '1_canceled'
+            elif 'rework' in sname:
+                self.state = '02_changes_requested'
+            else:
+                self.state = '01_in_progress'
+
     @api.onchange('state')
     def _onchange_state_auto_completed_date(self):
         if self.state == '1_done' and not self.completed_date:
             self.completed_date = fields.Date.context_today(self)
+        if self.state:
+            proj = self.project_id or (self.parent_id and self.parent_id.project_id)
+            if proj:
+                if self.state == '1_done':
+                    done_stage = self.env['project.task.type'].search([
+                        ('project_ids', 'in', [proj.id]),
+                        ('name', 'in', ['Implemented', 'Done'])
+                    ], limit=1)
+                    if done_stage:
+                        self.stage_id = done_stage.id
+                elif self.state == '1_canceled':
+                    cancel_stage = self.env['project.task.type'].search([
+                        ('project_ids', 'in', [proj.id]),
+                        ('name', 'in', ['Cancelled', 'Canceled'])
+                    ], limit=1)
+                    if cancel_stage:
+                        self.stage_id = cancel_stage.id
+                elif self.state == '02_changes_requested':
+                    rework_stage = self.env['project.task.type'].search([
+                        ('project_ids', 'in', [proj.id]),
+                        ('name', 'ilike', 'Rework')
+                    ], limit=1)
+                    if rework_stage:
+                        self.stage_id = rework_stage.id
 
     @api.depends('child_ids.quantification_type')
     def _compute_has_quantified_subtasks(self):
@@ -113,6 +159,27 @@ class Task(models.Model):
     @api.model_create_multi
     def create(self, vals_list):
         for vals in vals_list:
+            if 'stage_id' in vals:
+                stage = self.env['project.task.type'].browse(vals['stage_id'])
+                sname = (stage.name or '').strip().lower()
+                if sname in ['implemented', 'done'] or stage.fold:
+                    vals['state'] = '1_done'
+                    if 'completed_date' not in vals:
+                        vals['completed_date'] = fields.Date.context_today(self)
+                elif sname in ['cancelled', 'canceled']:
+                    vals['state'] = '1_canceled'
+                elif 'rework' in sname:
+                    vals['state'] = '02_changes_requested'
+            elif vals.get('parent_id') and not vals.get('stage_id'):
+                parent = self.browse(vals['parent_id'])
+                proj = parent.project_id
+                if proj:
+                    default_stage = self.env['project.task.type'].search([
+                        ('project_ids', 'in', [proj.id]),
+                        ('fold', '=', False)
+                    ], order='sequence, id', limit=1)
+                    if default_stage:
+                        vals['stage_id'] = default_stage.id
             if vals.get('state') == '1_done' and 'completed_date' not in vals:
                 vals['completed_date'] = fields.Date.context_today(self)
         return super().create(vals_list)
@@ -130,20 +197,63 @@ class Task(models.Model):
                     raise ValidationError("Start Date is locked and can only be modified by an Administrator for Client projects.")
                 if 'end_date' in vals and origin.end_date:
                     raise ValidationError("End Date is locked and can only be modified by an Administrator for Client projects.")
-                if 'date_deadline' in vals and origin.date_deadline:
+                if 'date_deadline' in vals and origin.date_deadline and not self.env.context.get('bypass_deadline_lock'):
                     raise ValidationError("Deadline is locked and can only be modified by an Administrator for Client projects.")
 
                 # 2. Top Status Restriction
                 if not task.parent_id and ('state' in vals or 'stage_id' in vals):
                     raise ValidationError("The status of top-level tasks on Client projects can only be modified by an Administrator.")
 
-        # 3. Auto-fill completion date when state changes to done
-        if vals.get('state') == '1_done' and 'completed_date' not in vals:
-            vals['completed_date'] = fields.Date.context_today(self)
-        elif 'stage_id' in vals and 'completed_date' not in vals:
+        # 3. Synchronize stage_id and state
+        if 'stage_id' in vals:
             stage = self.env['project.task.type'].browse(vals['stage_id'])
-            if stage.name == 'Done' or stage.fold:
-                vals['completed_date'] = fields.Date.context_today(self)
+            sname = (stage.name or '').strip().lower()
+            if sname in ['implemented', 'done'] or stage.fold:
+                vals['state'] = '1_done'
+                if 'completed_date' not in vals:
+                    vals['completed_date'] = fields.Date.context_today(self)
+            elif sname in ['cancelled', 'canceled']:
+                vals['state'] = '1_canceled'
+            elif 'rework' in sname:
+                vals['state'] = '02_changes_requested'
+            elif vals.get('state') not in ['1_done', '1_canceled', '02_changes_requested']:
+                vals['state'] = '01_in_progress'
+        elif 'state' in vals:
+            if vals['state'] == '1_done':
+                if 'completed_date' not in vals:
+                    vals['completed_date'] = fields.Date.context_today(self)
+                for task in self:
+                    proj = task.project_id or (task.parent_id and task.parent_id.project_id)
+                    if proj:
+                        done_stage = self.env['project.task.type'].search([
+                            ('project_ids', 'in', [proj.id]),
+                            ('name', 'in', ['Implemented', 'Done'])
+                        ], limit=1)
+                        if done_stage:
+                            vals['stage_id'] = done_stage.id
+                            break
+            elif vals['state'] == '1_canceled':
+                for task in self:
+                    proj = task.project_id or (task.parent_id and task.parent_id.project_id)
+                    if proj:
+                        cancel_stage = self.env['project.task.type'].search([
+                            ('project_ids', 'in', [proj.id]),
+                            ('name', 'in', ['Cancelled', 'Canceled'])
+                        ], limit=1)
+                        if cancel_stage:
+                            vals['stage_id'] = cancel_stage.id
+                            break
+            elif vals['state'] == '02_changes_requested':
+                for task in self:
+                    proj = task.project_id or (task.parent_id and task.parent_id.project_id)
+                    if proj:
+                        rework_stage = self.env['project.task.type'].search([
+                            ('project_ids', 'in', [proj.id]),
+                            ('name', 'ilike', 'Rework')
+                        ], limit=1)
+                        if rework_stage:
+                            vals['stage_id'] = rework_stage.id
+                            break
 
         return super(Task, self).write(vals)
 

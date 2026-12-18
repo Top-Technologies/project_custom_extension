@@ -10,6 +10,7 @@
                 <field name="is_project_manager" invisible="1"/>
                 <field name="is_admin_user" invisible="1"/>
                 <field name="is_client_project" invisible="1"/>
+                <field name="is_internal_project" invisible="1"/>
                 <field name="is_start_date_readonly" invisible="1"/>
                 <field name="is_end_date_readonly" invisible="1"/>
                 <field name="is_deadline_readonly" invisible="1"/>
@@ -39,7 +40,36 @@
                         </list>
                     </field>
                 </page>
+                <page string="Requests" name="task_requests">
+                    <field name="task_request_ids">
+                        <list editable="bottom">
+                            <field name="name" string="Requirement / Request"/>
+                            <field name="target_project_id" string="Project"/>
+                            <field name="start_date" string="Starting Date"/>
+                            <field name="date_deadline" string="Deadline"/>
+                            <field name="description" string="Description of Requirement"/>
+                            <field name="status" widget="badge"
+                                   decoration-info="status == 'new'"
+                                   decoration-warning="status == 'in_progress'"
+                                   decoration-success="status == 'done'"
+                                   decoration-muted="status == 'cancelled'"/>
+                        </list>
+                    </field>
+                </page>
             </xpath>
+            <!-- Hide the generic 5-state circle from the subtask list -->
+            <xpath expr="//page[@name='sub_tasks_page']//field[@name='child_ids']//list//field[@name='state']" position="attributes">
+                <attribute name="column_invisible">1</attribute>
+            </xpath>
+
+            <!-- Remove existing hidden stage_id at the bottom -->
+            <xpath expr="//page[@name='sub_tasks_page']//field[@name='child_ids']//list//field[@name='stage_id']" position="replace"/>
+
+            <!-- Place SDLC Phase prominently right before Title -->
+            <xpath expr="//page[@name='sub_tasks_page']//field[@name='child_ids']//list//field[@name='name']" position="before">
+                <field name="stage_id" string="SDLC Phase" widget="selection" options="{'no_create': True, 'no_open': True}" optional="show"/>
+            </xpath>
+
             <xpath expr="//page[@name='sub_tasks_page']//field[@name='child_ids']//list//field[@name='name']" position="after">
                 <field name="start_date" optional="show"/>
                 <field name="end_date" optional="show"/>
